@@ -1,0 +1,156 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      increment:
+        description: Version increment
+        type: choice
+        required: true
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
+      dry_run:
+        description: Build and preview the release
+        type: boolean
+        default: true
+
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/master' && github.repository == 'imyelo/docsify-pagination'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      RELEASE_IT_VERSION: '21.3.0'
+      NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.22.0'
+          package-manager-cache: false
+      - name: Check release state
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INCREMENT: ${{ inputs.increment }}
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+
+          : "${GITHUB_TOKEN:?GitHub Actions token is required}"
+          case "$INCREMENT" in patch|minor|major) ;; *) fail 'Invalid version increment.' ;; esac
+
+          remote_head=$(git ls-remote --exit-code origin refs/heads/master | cut -f1)
+          [[ $(git rev-parse HEAD) == "$GITHUB_SHA" && $remote_head == "$GITHUB_SHA" ]] ||
+            fail 'master has changed since dispatch. Start a new run from master.'
+
+          current=$(node -p "require('./package.json').version")
+          tag="v$current"
+          [[ $(git describe --tags --match 'v[0-9]*' --abbrev=0 HEAD) == "$tag" ]] ||
+            fail 'The package version must match the latest tag on master.'
+          release_commit=$(git rev-parse "refs/tags/$tag^{commit}")
+          npm_state=$(npm view docsify-pagination@latest version versions --json --prefer-online)
+          npm_latest=$(jq -er '.version' <<< "$npm_state")
+          npm_has_version() { jq -e --arg version "$1" '.versions | index($version) != null' <<< "$npm_state" >/dev/null; }
+
+          release_json="$RUNNER_TEMP/current-release.json"
+          github_status=$(curl --silent --show-error --retry 3 --max-time 30 \
+            --header "Authorization: Bearer $GITHUB_TOKEN" \
+            --output "$release_json" --write-out '%{http_code}' \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$tag")
+
+          case "$github_status" in
+            200)
+              jq -e '.draft == false and .prerelease == false' "$release_json" >/dev/null ||
+                fail "GitHub Release $tag must be a public stable release."
+              [[ $npm_latest == "$current" ]] && npm_has_version "$current" ||
+                fail "GitHub Release $tag exists, but npm latest does not match it."
+              [[ $release_commit != "$GITHUB_SHA" ]] || fail "There are no commits since $tag."
+
+              next=$(npm exec --yes --package="release-it@$RELEASE_IT_VERSION" -- \
+                release-it "$INCREMENT" --ci --release-version --no-github.release)
+              [[ $next =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Invalid next version: $next"
+              if git show-ref --verify --quiet "refs/tags/v$next" || npm_has_version "$next"; then
+                fail "Version $next already exists on Git or npm."
+              fi
+              echo 'mode=bump' >> "$GITHUB_OUTPUT"
+              echo "version=$next" >> "$GITHUB_OUTPUT"
+              echo 'publish_npm=true' >> "$GITHUB_OUTPUT"
+              ;;
+            404)
+              # A fresh dispatch can finish an interrupted release from its exact tagged source.
+              [[ $(git show -s --format=%s "$release_commit") == "chore(release): $tag" &&
+                 $(git show -s --format=%ae "$release_commit") == '41898282+github-actions[bot]@users.noreply.github.com' ]] ||
+                fail "Missing GitHub Release for $tag. Check the tag and release state."
+              if npm_has_version "$current"; then
+                [[ $npm_latest == "$current" ]] || fail "$current is published but lacks the npm latest tag."
+                echo 'publish_npm=false' >> "$GITHUB_OUTPUT"
+              else
+                [[ $(git describe --tags --match 'v[0-9]*' --abbrev=0 "$release_commit^1") == "v$npm_latest" ]] ||
+                  fail 'npm latest does not match the previous release. Check the registry before retrying.'
+                echo 'publish_npm=true' >> "$GITHUB_OUTPUT"
+              fi
+              git switch --detach "$release_commit"
+              echo 'mode=resume' >> "$GITHUB_OUTPUT"
+              ;;
+            *) fail "GitHub release lookup failed with HTTP $github_status." ;;
+          esac
+      - name: Install build dependencies
+        run: npm exec --yes --package=yarn@1.22.22 -- yarn install --frozen-lockfile --non-interactive
+      - name: Build and verify package contents
+        run: |
+          npm run prepublishOnly
+          npm pack --dry-run --json | jq -e '.[0].files |
+            any(.path == "dist/docsify-pagination.js" and .size > 0) and
+            any(.path == "dist/docsify-pagination.min.js" and .size > 0)'
+          node <<'NODE'
+          const assert = require('node:assert/strict');
+          const { readFileSync } = require('node:fs');
+          const { runInNewContext } = require('node:vm');
+
+          for (const bundle of ['docsify-pagination.js', 'docsify-pagination.min.js']) {
+            const window = {};
+            runInNewContext(readFileSync(`dist/${bundle}`, 'utf8'), { window }, { filename: bundle });
+            assert.equal(typeof window.$docsify.plugins[0], 'function', bundle);
+          }
+          NODE
+      - name: Preview or publish release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          RELEASE_MODE: ${{ steps.plan.outputs.mode }}
+          RELEASE_PUBLISH_NPM: ${{ steps.plan.outputs.publish_npm }}
+          RELEASE_VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          remote_head=$(git ls-remote --exit-code origin refs/heads/master | cut -f1)
+          if [[ $remote_head != "$GITHUB_SHA" ]]; then
+            echo '::error::master changed during this run. Start a new run from master.'
+            exit 1
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          args=(--ci --verbose)
+          if [[ $DRY_RUN == true ]]; then
+            args+=(--dry-run)
+          fi
+          if [[ $RELEASE_MODE == resume ]]; then
+            args+=(--no-increment --no-git.commit --no-git.tag --no-git.requireUpstream)
+          else
+            args+=("$RELEASE_VERSION" --git.requireBranch=master)
+          fi
+          # The hooks push the commit and tag together before npm publish, then release-it creates the GitHub Release.
+          npm exec --yes --package="release-it@$RELEASE_IT_VERSION" -- release-it "${args[@]}"

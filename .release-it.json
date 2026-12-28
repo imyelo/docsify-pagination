@@ -1,0 +1,21 @@
+{
+  "git": {
+    "commitMessage": "chore(release): v${version}",
+    "tagName": "v${version}",
+    "push": false
+  },
+  "npm": {
+    "publish": false,
+    "skipChecks": true
+  },
+  "github": {
+    "release": true,
+    "autoGenerate": true
+  },
+  "hooks": {
+    "before:github:release": [
+      "if [ \"$RELEASE_MODE\" = bump ]; then git push --atomic origin HEAD:refs/heads/master refs/tags/${tagName}; fi",
+      "if [ \"$RELEASE_PUBLISH_NPM\" = true ]; then npm publish --registry=https://registry.npmjs.org/ --tag latest; fi"
+    ]
+  }
+}
