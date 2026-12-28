@@ -57,9 +57,9 @@ class Link {
       return
     }
     return {
-      name: this.hyperlink.innerText,
+      name: this.hyperlink.textContent.trim(),
       href: this.hyperlink.getAttribute('href'),
-      chapterName: this.chapter && this.chapter.innerText || '',
+      chapterName: this.chapter && this.chapter.textContent.trim() || '',
       isExternal: this.hyperlink.getAttribute('target') === '_blank',
     }
   }
